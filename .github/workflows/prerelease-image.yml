@@ -1,0 +1,101 @@
+# Fork-only workflow, not meant for upstream.
+#
+# Builds a pre-release image of helm/chartmuseum#1169 (go 1.27.5 + golang.org/x/net
+# v0.65.0) with the same recipe as upstream's build.yml (unit tests, cross build,
+# acceptance tests, buildx with --no-cache --pull), limited to linux/amd64 and
+# linux/arm64, and publishes it to this fork's ghcr.io package. No release
+# artifacts, no cosign signature: consumers pin the image by digest.
+name: prerelease-image
+
+on:
+  push:
+    branches:
+      - prerelease-image
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      DOCKER_IMAGE: ghcr.io/${{ github.repository }}
+      DOCKER_PLATFORMS: linux/amd64,linux/arm64
+      # Head commit of helm/chartmuseum#1169: the image is built from exactly this tree.
+      SOURCE_SHA: e2b15ff583edc524090654f62f652d98dc952c94
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Reclaim disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+      - name: Checkout the pull request commit
+        uses: actions/checkout@v2
+        with:
+          ref: e2b15ff583edc524090654f62f652d98dc952c94
+      - name: Check the checked out commit
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: setup go environment
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: download dependencies
+        run: make bootstrap
+      - name: run unit tests
+        run: make test
+      - name: build binaries
+        run: make build-cross TARGETS="linux/amd64 linux/arm64"
+      - name: run acceptance tests
+        run: sudo pip install --ignore-installed virtualenv && make acceptance
+      - name: Prepare
+        id: prepare
+        run: printf 'version=pr1169-%s\n' "$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v1
+        with:
+          platforms: arm64
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@v2
+        with:
+          version: v0.9.1
+      - name: Docker Login
+        uses: docker/login-action@v1
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Docker Buildx (build and push)
+        id: image
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          metadata_file="$RUNNER_TEMP/chartmuseum-build-metadata.json"
+          docker buildx build --no-cache --pull --output type=image,push=true \
+            --metadata-file "$metadata_file" --platform "$DOCKER_PLATFORMS" \
+            --build-arg "revision=$(git rev-parse --short HEAD)" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.description=Pre-release build of helm/chartmuseum#1169" \
+            --tag "$DOCKER_IMAGE:$VERSION" .
+          digest=$(jq -er '."containerimage.digest" | strings | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata_file")
+          printf 'ref=%s:%s@%s\n' "$DOCKER_IMAGE" "$VERSION" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Docker Check Manifest
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE_REF"
+          {
+            echo '### Pre-release image'
+            echo
+            echo "\`$IMAGE_REF\`"
+            echo
+            echo "Go toolchain: \`$(go version)\`"
+            echo
+            echo '```'
+            go version -m _dist/linux-amd64/chartmuseum | grep -E 'golang.org/x/(net|crypto)\s' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Clear
+        if: always()
+        run: rm -f ${HOME}/.docker/config.json
